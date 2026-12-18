@@ -10,6 +10,7 @@
   const weekStart = s => addDays(s, -((parseDate(s).getDay() + 6) % 7));
   const quotaWeekStart = (task, date) => addDays(task.date, Math.floor(Math.max(0, diffDays(task.date, date)) / 7) * 7);
   const validDate = s => /^\d{4}-\d{2}-\d{2}$/.test(s || "");
+  const isFrozen = (task, date) => Array.isArray(task?.frozenDates) && task.frozenDates.includes(date);
 
   function migrateTask(task) {
     if (task.schedule || task.repeat === "none") return task;
@@ -38,8 +39,10 @@
     return { ...t, schedule: s };
   }
 
-  function occurs(task, date) {
-    if (!validDate(date) || !validDate(task.date) || date < task.date) return false;
+  function occurs(task, date, options = {}) {
+    if (!validDate(date) || !validDate(task?.date) || date < task.date) return false;
+    if (!options.includePaused && task.paused) return false;
+    if (!options.includeFrozen && isFrozen(task, date)) return false;
     if (task.repeat === "none" && !task.schedule) return task.date === date;
     const s = normalize(task).schedule;
     if (!s) return false;
@@ -60,6 +63,8 @@
     return out;
   }
 
+  // Note: Skipped occurrences remain in dueDates intentionally so Analytics counts them as missed.
+  // Only frozenDates (streak freeze) and paused habits are excluded from dueDates.
   function dueDates(task, start, end, todayDate) {
     const effectiveEnd = todayDate && todayDate < end ? todayDate : end;
     return datesBetween(start, effectiveEnd).filter(date => occurs(task, date));
@@ -67,9 +72,11 @@
 
   function expectedCount(task, start, end, todayDate) {
     const t = normalize(task);
+    if (t.paused) return 0;
     const due = dueDates(t, start, end, todayDate);
     if (t.schedule?.type !== "weekly_quota") return due.length;
-    const first = quotaWeekStart(t, start), last = quotaWeekStart(t, due.length ? due[due.length - 1] : end);
+    if (!due.length) return 0;
+    const first = quotaWeekStart(t, due[0]), last = quotaWeekStart(t, due[due.length - 1]);
     let weeks = 0;
     for (let cursor = first; cursor <= last; cursor = addDays(cursor, 7)) weeks++;
     return weeks * t.schedule.targetPerWeek;
@@ -79,13 +86,24 @@
     return dueDates(task, start, end, todayDate).filter(date => isDone(task, date));
   }
 
+  function weeklyQuotaProgress(task, date, isDone) {
+    const t = normalize(task);
+    if (t.schedule?.type !== "weekly_quota") return null;
+    const start = quotaWeekStart(t, date);
+    const end = addDays(start, 6);
+    const dates = datesBetween(start, end);
+    const done = dates.filter(d => occurs(t, d) && isDone(t, d)).length;
+    const target = t.schedule.targetPerWeek;
+    return { done, target, met: done >= target, weekStart: start, weekEnd: end };
+  }
+
   function stats(task, start, end, isDone, todayDate) {
     const t = normalize(task);
     const completedDatesList = completedDates(t, start, end, isDone, todayDate);
     const rawCompleted = completedDatesList.length;
     let completed = rawCompleted;
     const expected = expectedCount(t, start, end, todayDate);
-    if (t.schedule?.type === "weekly_quota") {
+    if (t.schedule?.type === "weekly_quota" && expected > 0) {
       completed = 0;
       const endDate = todayDate && todayDate < end ? todayDate : end;
       for (let cursor = quotaWeekStart(t, start); cursor <= quotaWeekStart(t, endDate); cursor = addDays(cursor, 7)) {
@@ -134,5 +152,26 @@
     return "";
   }
 
-  root.DaymarkRecurrence = { normalize, migrateTask, occurs, datesBetween, dueDates, expectedCount, completedDates, stats, streaks, label, addDays, weekStart };
-})(window);
+  const api = {
+    normalize,
+    migrateTask,
+    occurs,
+    datesBetween,
+    dueDates,
+    expectedCount,
+    completedDates,
+    weeklyQuotaProgress,
+    stats,
+    streaks,
+    label,
+    addDays,
+    weekStart,
+    quotaWeekStart,
+    isFrozen
+  };
+
+  root.DaymarkRecurrence = api;
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = api;
+  }
+})(typeof window !== "undefined" ? window : globalThis);
